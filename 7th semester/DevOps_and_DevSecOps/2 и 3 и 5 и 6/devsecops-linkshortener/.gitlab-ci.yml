@@ -1,0 +1,267 @@
+stages:
+  - secret_scan
+  - linter
+  - build
+  - sast
+  - tests
+  - sbom
+  - sca
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  SYFT_FILE_METADATA_SELECTION: "none"
+  DEFECTDOJO_URL: "http://host.docker.internal:8081"
+
+cache:
+  key:
+    files:
+      - backend/poetry.lock
+  paths:
+    - .cache/pypoetry/
+    - backend/.venv/
+  policy: pull-push
+
+.python-base:
+  image: localhost:5050/n3446-ame/devsecops-news-api/python-docker-ci:3.13
+  before_script:
+    - poetry config cache-dir "$CI_PROJECT_DIR/.cache/pypoetry"
+
+.checker:
+  before_script:
+    - |
+      wait_for_service() {
+        attempts=$1
+        url=$2
+        echo "Waiting for $url..."
+        while true; do
+          if curl -fsS "$url" > /dev/null; then
+            echo "Service $url is ready"
+            break
+          fi
+          if [ "$attempts" -le 0 ]; then
+            echo "Timeout: service $url did not become ready"
+            exit 1
+          fi
+          echo "Attempts left: $attempts. Sleeping 5s..."
+          sleep 5
+          attempts=$((attempts - 1))
+        done
+      }
+
+secret_scan:
+  extends: .python-base
+  stage: secret_scan
+  when: manual
+  allow_failure: true
+  cache: []
+  variables:
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "0"
+    DEFECTDOJO_URL: "http://host.docker.internal:8081"
+  before_script:
+    - |
+      if [ -z "${DEFECTDOJO_API_KEY}" ]; then
+        echo "ОШИБКА: CI/CD переменная DEFECTDOJO_API_KEY не задана"
+        exit 1
+      fi
+
+    - python -m venv /tmp/kingfisher
+    - /tmp/kingfisher/bin/pip install --quiet "kingfisher-bin>=2.18.1"
+  script:
+    - |
+      set +e
+
+      /tmp/kingfisher/bin/kingfisher scan . \
+        --git-history full \
+        --rules-path .kingfisher/custom-rules.yml \
+        --exclude '.kingfisher/**' \
+        --exclude '.cache/' \
+        --exclude '**/.cache/**' \
+        --exclude '.venv/' \
+        --exclude 'backend/.venv/' \
+        --exclude '**/__pycache__/**' \
+        --exclude '.pytest_cache/' \
+        --no-validate \
+        --no-update-check \
+        --jobs 2 \
+        --format json \
+        --output kingfisher-report.json
+
+      KF_EXIT=$?
+
+      set -e
+
+      echo "Kingfisher exit code: ${KF_EXIT}"
+
+      if [ ! -s kingfisher-report.json ]; then
+        echo "ОШИБКА: Kingfisher не создал JSON-отчёт"
+        exit 1
+      fi
+
+      echo "Импорт отчёта Kingfisher в DefectDojo..."
+
+      curl --fail-with-body --silent --show-error \
+        --request POST \
+        "${DEFECTDOJO_URL}/api/v2/reimport-scan/" \
+        --header "Authorization: Token ${DEFECTDOJO_API_KEY}" \
+        --form "scan_type=Kingfisher Scan" \
+        --form "file=@kingfisher-report.json" \
+        --form "product_type_name=Research and Development" \
+        --form "product_name=${CI_PROJECT_NAME}" \
+        --form "engagement_name=Secret Scanning" \
+        --form "test_title=Kingfisher Scan" \
+        --form "auto_create_context=true" \
+        --form "close_old_findings=true" \
+        --form "close_old_findings_product_scope=false" \
+        --form "minimum_severity=Info" \
+        --form "active=true" \
+        --form "verified=false" \
+        --form "branch_tag=${CI_COMMIT_REF_NAME}" \
+        --form "commit_hash=${CI_COMMIT_SHA}"
+
+      echo ""
+      echo "Отчёт успешно передан в DefectDojo"
+
+      case "${KF_EXIT}" in
+        0)
+          echo "Секреты не обнаружены."
+          exit 0
+          ;;
+        200|205)
+          echo "Обнаружены секреты. Pipeline остановлен."
+          exit "${KF_EXIT}"
+          ;;
+        *)
+          echo "ОШИБКА: Kingfisher завершился с неожиданным кодом ${KF_EXIT}"
+          exit "${KF_EXIT}"
+          ;;
+      esac
+
+  artifacts:
+    when: always
+    paths:
+      - kingfisher-report.json
+    expire_in: 46 days
+
+linter:
+  extends: .python-base
+  stage: linter
+  needs: []
+  script:
+    - cd backend
+    - poetry config virtualenvs.in-project true
+    - poetry install --with dev
+    - cd ..
+    - pre-commit run --all-files
+
+build:
+  extends: .python-base
+  stage: build
+  needs:
+    - linter
+  script:
+    - cp .env.example .env
+    - docker compose build
+
+# SAST: SonarQube Community Build on the GitLab host (settings: sonar-project.properties).
+# Runs after build and before deploy; fails when the project's quality gate fails (vulnerabilities / unreviewed hotspots).
+# CI/CD variables: SONAR_TOKEN (masked) is required, SONAR_HOST_URL is optional.
+sast:
+  extends: .python-base
+  stage: sast
+  needs:
+    - build
+  when: manual
+  allow_failure: true
+  cache:
+    key: sast-pysonar
+    paths:
+      - .cache/pip/
+      - .sonar/cache/
+    when: always
+  variables:
+    SONAR_HOST_URL: "http://host.docker.internal:9000"
+    SONAR_USER_HOME: "$CI_PROJECT_DIR/.sonar"
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+    # Full history for SCM blame data in SonarQube
+    GIT_DEPTH: "0"
+  before_script:
+    - test -n "$SONAR_TOKEN" || { echo "SONAR_TOKEN CI/CD variable is not set"; exit 1; }
+    - python -m venv /tmp/pysonar
+    - /tmp/pysonar/bin/pip install --quiet "pysonar==1.9.0.5762"
+  script:
+    - /tmp/pysonar/bin/pysonar --sonar-host-url="$SONAR_HOST_URL" --sonar-token="$SONAR_TOKEN"
+
+tests:
+  extends: .python-base
+  stage: tests
+  needs:
+    - build
+  script:
+    - cp .env.example .env
+    - docker compose up -d
+    - cd backend
+    - poetry config virtualenvs.in-project true
+    - poetry install --with dev
+    - cd ..
+    - !reference [.checker, before_script]
+    - wait_for_service 24 "http://host.docker.internal:8000/health"
+    - cd backend
+    - set -a && source ../.env && set +a
+    - export DATABASE_URL="postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@host.docker.internal:5432/${POSTGRES_DB}"
+    - export SYNC_DATABASE_URL="postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@host.docker.internal:5432/${POSTGRES_DB}"
+    - export REDIS_HOST="host.docker.internal"
+    - export REDIS_PORT="6379"
+    - export CELERY_BROKER_URL="redis://host.docker.internal:6379/1"
+    - export CELERY_RESULT_BACKEND="redis://host.docker.internal:6379/2"
+    - export BASE_URL="http://host.docker.internal:8000"
+    - poetry run pytest
+  after_script:
+    - docker compose ps || true
+    - |
+      if [ "$CI_JOB_STATUS" != "success" ]; then
+        docker compose logs || true
+      fi
+    - docker compose down -v || true
+
+sbom:
+  image: python:3.13-bookworm
+  stage: sbom
+  cache: []
+  needs: []
+  script:
+    - mkdir -p sca
+    - sh ci/syft.sh scan dir:backend --source-name linkshortener --override-default-catalogers python-package-cataloger --select-catalogers=-file -o cyclonedx-json=sca/linkshortener.cdx.json
+    - python -c 'import json; assert json.load(open("sca/linkshortener.cdx.json"))["components"], "Empty SBOM"'
+  artifacts:
+    name: "sbom-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - sca/linkshortener.cdx.json
+    expire_in: 30 days
+
+dependency-track:
+  image: python:3.13-bookworm
+  stage: sca
+  cache: []
+  needs:
+    - job: sbom
+      artifacts: true
+  resource_group: linkshortener-sca
+  script:
+    - python ci/dependency_track.py sca/linkshortener.cdx.json "$DTRACK_PROJECT_UUID" sca/app
+    - sh ci/defectdojo.sh sca/app/findings.json "$DOJO_TEST_ID" > sca/app/dojo-import.json
+  artifacts:
+    name: "sca-${CI_COMMIT_SHORT_SHA}"
+    when: always
+    paths:
+      - sca/app/
+    expire_in: 30 days
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # Avoid duplicate branch + MR pipelines when an MR is open
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - when: never
